@@ -8,6 +8,7 @@
 
 library("metafor")
 library("R2OpenBUGS")
+library("coda")
 
 # あらかじめ、以下のページから、OpenBUGSをインストールしておく必要があります。
 # https://www.mrc-bsu.cam.ac.uk/software/bugs-project
@@ -102,37 +103,38 @@ summary(fit_re)
 
 ## ベイズ流メタアナリシス
 
-rma01 <- function(){
+rma01 <- function() {
 
-    for (i in 1:N) {
-	
-        rc[i] ~ dbin(pc[i], nc[i])
-        rm[i] ~ dbin(pm[i], nm[i])
+  for (i in 1:N) {
 
-        logit(pc[i]) <- gamma[i]
-        logit(pm[i]) <- gamma[i] + delta[i]
+    rc[i] ~ dbin(pc[i], nc[i])
+    rm[i] ~ dbin(pm[i], nm[i])
 
-        gamma[i] ~ dnorm(0, 0.0001)          # Prior for control-arm log odds
-        delta[i] ~ dnorm(mu, precision)      # Random effects
+    logit(pc[i]) <- gamma[i]
+    logit(pm[i]) <- gamma[i] + delta[i]
 
-        ORi[i] <- exp(delta[i])
+    gamma[i] ~ dnorm(0, 0.0001)
+    delta[i] ~ dnorm(mu, precision)
 
-    }
+    ORi[i] <- exp(delta[i])
+  }
 
-    delta.new ~ dnorm(mu, precision)
+  delta.new ~ dnorm(mu, precision)
 
-    mu ~ dnorm(0, 0.0001)
-    tau ~ dunif(0, 5)
+  mu ~ dnorm(0, 0.0001)
+  tau ~ dunif(0, 5)
 
-    precision <- 1 / (tau * tau)
-    tau.sq <- tau * tau
+  precision <- 1 / (tau * tau)
+  tau.sq <- tau * tau
 
-    OR <- exp(mu)
-    OR.new <- exp(delta.new)
+  OR <- exp(mu)
+  OR.new <- exp(delta.new)
 
-    less0 <- min(delta.new, 0)
-    prob0 <- 1 - equals(less0, 0)
+  # 平均効果が有益：OR < 1 <=> mu < 0
+  prob.mu <- step(-mu)
 
+  # 新しい交換可能な研究で真の効果が有益
+  prob.new <- step(-delta.new)
 }
 
 ###
@@ -146,29 +148,120 @@ pm.init <- (rm + 0.5) / (nm + 1)
 gamma.init <- qlogis(pc.init)
 delta.init <- qlogis(pm.init) - qlogis(pc.init)
 
-mainits <- function(){
-    list(
-        mu = mean(delta.init),
-        tau = max(sd(delta.init), 0.2),
-        gamma = gamma.init,
-        delta = delta.init
-    )
+mainits <- function() {
+  list(
+    mu = rnorm(1, mean(delta.init), 0.20),
+    tau = runif(1, 0.10, 1.00),
+    gamma = gamma.init + rnorm(N, 0, 0.05),
+    delta = delta.init + rnorm(N, 0, 0.05)
+  )
 }
 
 
 ## OpenBUGSによるMCMC
 
 rmaout.01 <- bugs(
-    data = bmadata,
-    inits = mainits,
-    parameters.to.save = c("OR", "OR.new", "ORi", "mu", "tau", "delta.new", "prob0"),
-    model.file = rma01,
-    n.chains = 1,
-    n.iter = 25000,
-    n.burnin = 5000,
-    bugs.seed = 12,
-    DIC = FALSE,
-    debug = FALSE
+  data = bmadata,
+  inits = mainits,
+  parameters.to.save = c(
+    "OR",
+    "OR.new",
+    "ORi",
+    "mu",
+    "tau",
+    "tau.sq",
+    "delta",
+    "delta.new",
+    "prob.mu",
+    "prob.new"
+  ),
+  model.file = rma01,
+  n.chains = 4,
+  n.iter = 25000,
+  n.burnin = 5000,
+  n.thin = 1,
+  bugs.seed = 12,
+  DIC = FALSE,
+  debug = FALSE
 )
 
-print(rmaout.01, digits = 2)
+print(rmaout.01, digits = 3)
+
+###
+
+## 主要な結果の表示
+
+main.par <- c("OR", "mu", "tau", "tau.sq", "OR.new", "prob.mu", "prob.new")
+available.par <- intersect(main.par, rownames(rmaout.01$summary))
+
+print(
+  rmaout.01$summary[available.par, , drop = FALSE],
+  digits = 3
+)
+
+if ("prob.mu" %in% rownames(rmaout.01$summary)) {
+  cat(
+    "\nPosterior probability P(mu < 0 | y) =",
+    rmaout.01$summary["prob.mu", "mean"],
+    "\n"
+  )
+}
+
+if ("prob.new" %in% rownames(rmaout.01$summary)) {
+  cat(
+    "Posterior predictive probability P(delta.new < 0 | y) =",
+    rmaout.01$summary["prob.new", "mean"],
+    "\n"
+  )
+}
+
+###
+
+## MCMC収束診断
+
+mcmc.out <- as.mcmc.list(rmaout.01)
+
+# 主要パラメータの trace plots
+coda::traceplot(mcmc.out[, c("mu", "tau")])
+
+# Gelman-Rubin convergence diagnostic
+print(
+  coda::gelman.diag(
+    mcmc.out[, c("mu", "tau")],
+    autoburnin = FALSE,
+    multivariate = FALSE
+  )
+)
+
+# Effective sample sizes
+print(
+  coda::effectiveSize(
+    mcmc.out[, c("mu", "tau")]
+  )
+)
+
+# 全監視パラメータのR-hatとeffective sample size
+if (all(c("Rhat", "n.eff") %in% colnames(rmaout.01$summary))) {
+
+  convergence.summary <- rmaout.01$summary[
+    ,
+    c("Rhat", "n.eff"),
+    drop = FALSE
+  ]
+
+  print(convergence.summary)
+
+  finite.rhat <- convergence.summary[
+    is.finite(convergence.summary[, "Rhat"]),
+    "Rhat"
+  ]
+
+  if (length(finite.rhat) > 0) {
+    cat(
+      "\nMaximum R-hat among monitored quantities =",
+      max(finite.rhat),
+      "\n"
+    )
+  }
+}
+
